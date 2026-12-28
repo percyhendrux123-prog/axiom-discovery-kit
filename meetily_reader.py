@@ -15,7 +15,7 @@ Python 3.10+, standard library only.
   python3 meetily_reader.py --list
   python3 meetily_reader.py --meeting "<id or part of the title>" --out ./out
 """
-import argparse, atexit, functools, json, math, os, re, shutil, signal, sqlite3, sys, tempfile, time
+import argparse, atexit, functools, hashlib, json, math, os, re, shutil, signal, sqlite3, stat, sys, tempfile, time
 from pathlib import Path
 
 DEFAULT_DB = Path.home() / "Library/Application Support/com.meetily.ai/meeting_minutes.sqlite"
@@ -43,7 +43,9 @@ MAX_TRANSCRIPT_CHARS = 500_000
 MAX_SENTENCES = 10_000
 MAX_SUMMARY_CHARS = 200_000
 MAX_ITEMS = 300
+SQLITE_DONE = 101
 SNAPSHOT_SECONDS = 60
+COPY_PAGES = 25_000  # per step, about 100 MB; the time limit is checked between steps
 QUERY_SECONDS = 60
 TABLES = ("meetings", "transcripts", "summary_processes")
 UNSEEN = re.compile(r"[\x00-\x20\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+")
@@ -57,6 +59,13 @@ def oneline(value) -> str:
 def md_safe(text) -> str:
     """Stop database text from becoming HTML, an image or a link when the Markdown is previewed."""
     return str(text).replace("<", "&lt;").replace("![", "!\\[").replace("](", "]\\(").replace("]:", "]\\:")
+
+
+def md_code(text) -> str:
+    """Text as a Markdown code span, fenced by one more backtick than the longest run inside it."""
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    pad = " " if "`" in text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def _wal_header(path: Path) -> bool:
@@ -92,7 +101,7 @@ def _quiescent_copy(db: Path, tmp: Path, tries: int = 3) -> Path:
              "being read). " + FAIL_CLOSED)
 
 
-def open_copy(db: Path, pages: int = -1, progress=None) -> sqlite3.Connection:
+def open_copy(db: Path, pages: int = COPY_PAGES, progress=None) -> sqlite3.Connection:
     """Return a read-only connection to one coherent snapshot of the Meetily database.
 
     While Meetily runs, the source is opened in SQLite's read-only mode and copied with the backup
@@ -129,11 +138,12 @@ def _snapshot(db: Path, pages: int, progress) -> sqlite3.Connection:
         # sqlite3 retries a busy source for ever; this is the only way out.
         if progress:
             progress(status, remaining, total)
-        if remaining and time.monotonic() > deadline:
+        # `remaining` is 0 while the source is still locked, so only the status says it is done.
+        if status != SQLITE_DONE and time.monotonic() > deadline:
             raise TimeoutError("the snapshot took too long; the database stayed busy")
 
     try:
-        src = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
+        src = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=min(5, SNAPSHOT_SECONDS))
         src.execute("select count(*) from sqlite_master").fetchone()
     except sqlite3.OperationalError as e:
         # Fail closed. Only "unable to open" on a closed WAL database with no sidecar files may fall
@@ -190,13 +200,17 @@ def seconds(value):
 
 
 def segments(con, mid):
-    count, chars = con.execute("select count(*), coalesce(sum(length(transcript)), 0) from transcripts "
-                               "where meeting_id = ?", (mid,)).fetchone()
-    if count > MAX_SENTENCES or chars > MAX_TRANSCRIPT_CHARS:
-        sys.exit(f"This meeting's transcript is too large ({count} segments, {chars} characters). Nothing was written.")
+    # Bytes, because SQLite's length() of a text stops at the first NUL. A character is at most 4 bytes.
+    count, size = con.execute("select count(*), coalesce(sum(length(cast(transcript as blob))), 0) from transcripts "
+                              "where meeting_id = ?", (mid,)).fetchone()
+    if count > MAX_SENTENCES or size > 4 * MAX_TRANSCRIPT_CHARS:
+        sys.exit(f"This meeting's transcript is too large ({count} segments, {size} bytes). Nothing was written.")
     rows = con.execute("""select transcript, timestamp, audio_start_time, audio_end_time, speaker
                           from transcripts where meeting_id = ?
                           order by coalesce(audio_start_time, 0), timestamp""", (mid,)).fetchall()
+    chars = sum(len(r["transcript"]) for r in rows if isinstance(r["transcript"], str))
+    if chars > MAX_TRANSCRIPT_CHARS:
+        sys.exit(f"This meeting's transcript is too large ({count} segments, {chars} characters). Nothing was written.")
     out = []
     for r in rows:
         if r["transcript"] is None:
@@ -212,14 +226,17 @@ def segments(con, mid):
 
 
 def summary_markdown(con, mid):
-    r = con.execute("select status, length(result) as n from summary_processes where meeting_id = ?",
+    r = con.execute("select status, length(cast(result as blob)) as n from summary_processes where meeting_id = ?",
                     (mid,)).fetchone()
     if not r:
         return None, None
     status = oneline(r["status"] or "") or None
-    if (r["n"] or 0) > MAX_SUMMARY_CHARS:
-        sys.exit(f"This meeting's summary is too large ({r['n']} characters). Nothing was written.")
+    too_large = f"This meeting's summary is too large ({r['n']} bytes). Nothing was written."
+    if (r["n"] or 0) > 4 * MAX_SUMMARY_CHARS:
+        sys.exit(too_large)
     result = con.execute("select result from summary_processes where meeting_id = ?", (mid,)).fetchone()["result"]
+    if isinstance(result, str) and len(result) > MAX_SUMMARY_CHARS:
+        sys.exit(too_large)
     if not result or not isinstance(result, str):
         return None, status
     try:
@@ -449,7 +466,7 @@ def write_transcript(meeting, segs, path):
 
 
 def id_line(meeting):
-    return f"Meetily meeting id `{oneline(meeting['id'])}`, created {md_safe(meeting['created_at'])}."
+    return f"Meetily meeting id {md_code(oneline(meeting['id']))}, created {md_safe(meeting['created_at'])}."
 
 
 def write_extraction(x, path):
@@ -492,30 +509,48 @@ def slug(text):
 
 
 def out_dir(out: Path, meeting) -> Path:
-    """A folder directly under `out`. A title such as ".." cannot leave it, and two meetings with
-    one title do not overwrite each other."""
-    tag = slug(meeting["id"]) or "meeting"
-    d = out / (slug(meeting["title"]) or tag)
-    old = d / "transcript.md"
-    if old.is_file():
-        with open(old, encoding="utf-8", errors="replace") as f:
-            if id_line(meeting).split(",")[0] not in f.read(2000):
-                d = out / f"{d.name}-{tag}"
+    """A folder directly under `out`, named by title and by a hash of the whole meeting id, so a title
+    such as ".." cannot leave it and no two meetings share one."""
+    tag = hashlib.sha256(meeting["id"].encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    d = out / f"{slug(meeting['title']) or 'meeting'}-{tag}"
+    old = d / "extraction.json"
+    if old.exists():
+        try:
+            owner = json.loads(old.read_text(encoding="utf-8"))["meeting"]["id"]
+        except (ValueError, KeyError, TypeError):
+            owner = None
+        if owner != meeting["id"]:
+            sys.exit(f"{d} holds something else. Move it away and try again. Nothing was written.")
     return d
 
 
+def _open_plain_folder(d: Path) -> int:
+    """A handle on `d` itself. A symlink there would send the files somewhere else."""
+    seen = os.lstat(d)
+    if stat.S_ISDIR(seen.st_mode):
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if os.path.samestat(seen, os.fstat(fd)):
+            return fd
+        os.close(fd)
+    sys.exit(f"{d} is not a plain folder. Nothing was written.")
+
+
 def write_outputs(d: Path, meeting, segs, x):
-    """Write all three files beside their final names first, so a full disk leaves no half file."""
+    """Write all three files beside the folder first, so a full disk leaves no half file."""
     d.mkdir(parents=True, exist_ok=True)
-    part = Path(tempfile.mkdtemp(prefix=".part-", dir=d))
+    folder = _open_plain_folder(d)
     try:
-        write_transcript(meeting, segs, part / "transcript.md")
-        (part / "extraction.json").write_text(json.dumps(x, indent=1), encoding="utf-8")
-        write_extraction(x, part / "extraction.md")
-        for name in ("transcript.md", "extraction.json", "extraction.md"):
-            os.replace(part / name, d / name)
+        part = Path(tempfile.mkdtemp(prefix=".part-", dir=d.parent))
+        try:
+            write_transcript(meeting, segs, part / "transcript.md")
+            (part / "extraction.json").write_text(json.dumps(x, indent=1), encoding="utf-8")
+            write_extraction(x, part / "extraction.md")
+            for name in ("transcript.md", "extraction.json", "extraction.md"):
+                os.replace(part / name, name, dst_dir_fd=folder)
+        finally:
+            shutil.rmtree(part, ignore_errors=True)
     finally:
-        shutil.rmtree(part, ignore_errors=True)
+        os.close(folder)
 
 
 def main():

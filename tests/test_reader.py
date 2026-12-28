@@ -2,7 +2,7 @@
 
   python3 -m unittest discover -s tests
 """
-import ast, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
+import ast, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -221,6 +221,54 @@ class HardeningTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.refused(r, "took too long")
 
+    def test_database_that_is_busy_from_the_start_is_given_up(self):
+        self.make()
+        real, held, deadline = sqlite3.connect, [], [0]
+
+        def free_again(*_):  # so the old behaviour fails this test instead of hanging it
+            if time.monotonic() > deadline[0]:
+                held[0].rollback()
+
+        def connect(path, *a, **k):
+            if str(path).endswith("snapshot.sqlite") and not held:  # the checks passed, the copy has not begun
+                held.append(real(self.db, isolation_level=None))
+                held[0].execute("begin exclusive")
+                deadline[0] = time.monotonic() + 3
+            return real(path, *a, **k)
+
+        started = time.monotonic()
+        with mock.patch.object(mr, "SNAPSHOT_SECONDS", 0.3), mock.patch.object(mr.sqlite3, "connect", connect), \
+                self.assertRaises(SystemExit) as e:
+            mr.open_copy(self.db, progress=free_again)
+        held[0].close()
+        self.assertIn("took too long", str(e.exception))
+        self.assertLess(time.monotonic() - started, 3)
+        mr.open_copy(self.db).close()
+
+    def test_text_after_a_nul_counts_towards_the_limits(self):
+        long = "a\0" + "x" * 1000
+        self.make(("update transcripts set transcript=? where id='t0'", long), ("update summary_processes set result=?", long))
+        con = mr.open_copy(self.db)
+        self.addCleanup(con.close)
+        rest = len(SEGS[1]["text"])
+        for limit, ok in ((1002, True), (1001, False), (100, False)):
+            for name, size, call in (("MAX_TRANSCRIPT_CHARS", limit + rest, mr.segments), ("MAX_SUMMARY_CHARS", limit, mr.summary_markdown)):
+                with self.subTest(name=name, limit=limit), mock.patch.object(mr, name, size):
+                    if ok:
+                        call(con, "m1")
+                    else:
+                        self.assertRaises(SystemExit, call, con, "m1")
+
+    def test_a_meeting_id_stays_inside_its_code_span(self):
+        for mid in ("prefix`<b>x</b>`suffix", "``<b>``", "`", "a` `b", "plain"):
+            with self.subTest(mid=mid):
+                line = mr.id_line({"id": mid, "created_at": ""})
+                fence = re.search("`+", line).group()
+                # CommonMark: a code span ends at the next run of exactly as many backticks.
+                spans = re.findall(r"(?<!`)" + fence + r"(?!`)(.+?)(?<!`)" + fence + r"(?!`)", line)
+                self.assertEqual([s.strip(" ") if "`" in mid else s for s in spans], [mid])
+                self.assertEqual(line.count("<"), mid.count("<"))
+
     def test_size_limits_and_full_disk(self):
         self.make()
         for name, value, words in (("MAX_DB_BYTES", 10, "larger than"),):
@@ -269,8 +317,52 @@ class HardeningTests(unittest.TestCase):
         c.close()
         for mid in ("m2", "m2", "m1"):
             self.assertEqual(self.cli("--meeting", mid, "--out", str(self.dir / "out")).returncode, 0)
-        self.assertEqual(sorted(p.name for p in (self.dir / "out").iterdir()), ["Test-call", "Test-call-m2"])
-        self.assertIn("`m1`", (self.dir / "out/Test-call/transcript.md").read_text())
+        folders = sorted((self.dir / "out").iterdir())
+        self.assertEqual(len(folders), 2)
+        self.assertEqual({json.loads((d / "extraction.json").read_text())["meeting"]["id"] for d in folders}, {"m1", "m2"})
+        for d in folders:
+            self.assertRegex(d.name, r"^Test-call-[0-9a-f]{16}$")
+
+    def test_no_title_can_take_another_meetings_folder(self):
+        out = self.dir / "out"
+        first = self.write(("update meetings set title='Call'",))
+        c = sqlite3.connect(self.db)
+        c.executemany("insert into meetings (id, title, created_at) values (?,?,'2026-11-02')",
+                      [("m2", "Call-m3"), ("m3", "Call"), ("m4", first.name)])
+        c.commit()
+        c.close()
+        for mid in ("m2", "m3", "m4", "m1"):
+            self.assertEqual(self.cli("--meeting", mid, "--out", str(out)).returncode, 0)
+        ids = [json.loads(p.read_text())["meeting"]["id"] for p in out.glob("*/extraction.json")]
+        self.assertEqual(sorted(ids), ["m1", "m2", "m3", "m4"])
+
+    def test_a_folder_that_holds_something_else_is_left_alone(self):
+        d = self.write()
+        for other in ('{"meeting": {"id": "m9"}}', "not json", "[]"):
+            (d / "extraction.json").write_text(other)
+            self.refused(self.cli("--meeting", "m1", "--out", str(d.parent)), "holds something else")
+            self.assertEqual((d / "extraction.json").read_text(), other)
+
+    def test_a_symlinked_meeting_folder_is_refused(self):
+        d = self.write()
+        elsewhere = self.dir / "elsewhere"
+        shutil.rmtree(d)
+        for target_exists in (True, False):
+            if target_exists:
+                elsewhere.mkdir()
+            else:
+                elsewhere.rmdir()
+            d.unlink(missing_ok=True)
+            d.symlink_to(elsewhere)
+            r = self.cli("--meeting", "m1", "--out", str(d.parent))
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertEqual(list(elsewhere.iterdir()) if target_exists else [], [])
+        # The folder the person names may itself be a link.
+        d.unlink()
+        (self.dir / "link").symlink_to(d.parent)
+        self.assertEqual(self.cli("--meeting", "m1", "--out", str(self.dir / "link")).returncode, 0)
+        self.assertTrue((d / "transcript.md").is_file())
 
     def test_one_odd_value_does_not_stop_the_meeting(self):
         for sql, value in (("update transcripts set transcript=? where id='t0'", None),
