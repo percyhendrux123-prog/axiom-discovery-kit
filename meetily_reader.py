@@ -15,7 +15,7 @@ Python 3.10+, standard library only.
   python3 meetily_reader.py --list
   python3 meetily_reader.py --meeting "<id or part of the title>" --out ./out
 """
-import argparse, atexit, json, os, re, shutil, sqlite3, sys, tempfile
+import argparse, atexit, functools, json, math, os, re, shutil, signal, sqlite3, sys, tempfile, time
 from pathlib import Path
 
 DEFAULT_DB = Path.home() / "Library/Application Support/com.meetily.ai/meeting_minutes.sqlite"
@@ -37,6 +37,26 @@ CANDIDATE_NOTE = ("A candidate quote is the closest transcript sentence(s) by wo
 
 SIDECARS = ("-wal", "-shm", "-journal")
 FAIL_CLOSED = ("Quit Meetily, or wait a moment, and try again. Nothing was read.")
+# Limits far above a real meeting. Anything past them stops the run instead of filling the disk or running for hours.
+MAX_DB_BYTES = 2 * 1024 ** 3
+MAX_TRANSCRIPT_CHARS = 500_000
+MAX_SENTENCES = 10_000
+MAX_SUMMARY_CHARS = 200_000
+MAX_ITEMS = 300
+SNAPSHOT_SECONDS = 60
+QUERY_SECONDS = 60
+TABLES = ("meetings", "transcripts", "summary_processes")
+UNSEEN = re.compile(r"[\x00-\x20\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+")
+
+
+def oneline(value) -> str:
+    """Database text as one line of plain characters: no line breaks, terminal codes or bidi overrides."""
+    return UNSEEN.sub(" ", str(value)).strip()
+
+
+def md_safe(text) -> str:
+    """Stop database text from becoming HTML, an image or a link when the Markdown is previewed."""
+    return str(text).replace("<", "&lt;").replace("![", "!\\[").replace("](", "]\\(").replace("]:", "]\\:")
 
 
 def _wal_header(path: Path) -> bool:
@@ -81,13 +101,39 @@ def open_copy(db: Path, pages: int = -1, progress=None) -> sqlite3.Connection:
     WAL-mode file with no -shm cannot be opened read-only, so the single main file is copied under the
     narrow checks in _quiescent_copy. Every other open error (locked, rollback journal present, not a
     WAL file) fails closed. The original database is never opened for writing.
-    `pages` / `progress` pass through to Connection.backup (the tests use them to interleave a writer)."""
-    if not db.exists():
+    `pages` / `progress` pass through to Connection.backup (the tests use them to interleave a writer).
+    A symlink is followed once, so the sidecar checks look beside the real file."""
+    try:
+        db = db.resolve(strict=True)
+    except (OSError, RuntimeError):
         sys.exit(f"Meetily database not found: {db}")
+    if not db.is_file():
+        sys.exit(f"Not a regular file: {db}. Nothing was read.")
+    try:
+        return _snapshot(db, pages, progress)
+    except (sqlite3.Error, OSError) as e:
+        sys.exit(f"Could not read Meetily's database safely ({e}). " + FAIL_CLOSED)
+
+
+def _snapshot(db: Path, pages: int, progress) -> sqlite3.Connection:
+    size = sum(p.stat().st_size for p in (db, Path(str(db) + "-wal")) if p.exists())
+    if size > MAX_DB_BYTES:
+        sys.exit(f"Meetily's database is larger than {MAX_DB_BYTES} bytes. Nothing was read.")
+    if shutil.disk_usage(tempfile.gettempdir()).free < 2 * size:
+        sys.exit("Not enough free disk space for a private snapshot. Nothing was read.")
     tmp = Path(tempfile.mkdtemp(prefix="meetily-read-"))
     atexit.register(shutil.rmtree, tmp, True)
+    deadline = time.monotonic() + SNAPSHOT_SECONDS
+
+    def step(status, remaining, total):
+        # sqlite3 retries a busy source for ever; this is the only way out.
+        if progress:
+            progress(status, remaining, total)
+        if remaining and time.monotonic() > deadline:
+            raise TimeoutError("the snapshot took too long; the database stayed busy")
+
     try:
-        src = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        src = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
         src.execute("select count(*) from sqlite_master").fetchone()
     except sqlite3.OperationalError as e:
         # Fail closed. Only "unable to open" on a closed WAL database with no sidecar files may fall
@@ -98,22 +144,33 @@ def open_copy(db: Path, pages: int = -1, progress=None) -> sqlite3.Connection:
     snap = tmp / "snapshot.sqlite"
     out = sqlite3.connect(snap)
     try:
-        src.backup(out, pages=pages, progress=progress)
+        src.backup(out, pages=pages, progress=step)
+        out.execute("pragma journal_mode=delete")  # the snapshot then opens read-only with no sidecar files
     finally:
         src.close()
-    out.execute("pragma journal_mode=delete")  # the snapshot then opens read-only with no sidecar files
-    out.close()
+        out.close()
     con = sqlite3.connect(f"{snap.as_uri()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    con.text_factory = lambda b: b.decode("utf-8", "replace")  # one bad byte must not hide every meeting
+    con.execute("pragma trusted_schema=off")
+    stop = time.monotonic() + QUERY_SECONDS
+    con.set_progress_handler(lambda: time.monotonic() > stop, 10_000)
+    for name in TABLES:
+        row = con.execute("select type, sql from sqlite_master where name = ?", (name,)).fetchone()
+        # A view or virtual table under one of these names could run anything, for ever.
+        if not row or row["type"] != "table" or row["sql"].upper().startswith("CREATE VIRTUAL"):
+            sys.exit(f"Not a Meetily database: no ordinary table named {name}. Nothing was read.")
     return con
 
 
 def list_meetings(con):
-    q = """select m.id, m.title, m.created_at, m.folder_path,
+    q = """select m.id, substr(m.title, 1, 300) as title, substr(m.created_at, 1, 40) as created_at,
                   (select count(*) from transcripts t where t.meeting_id = m.id) as segs,
                   (select status from summary_processes s where s.meeting_id = m.id) as summary
-           from meetings m order by m.created_at"""
-    return [dict(r) for r in con.execute(q)]
+           from meetings m where typeof(m.id) = 'text' order by m.created_at"""
+    return [{**dict(r), "title": oneline(r["title"] or "") or "Untitled",
+             "created_at": oneline(r["created_at"] or ""), "summary": oneline(r["summary"] or "none")}
+            for r in con.execute(q)]
 
 
 def find_meeting(con, key):
@@ -127,24 +184,52 @@ def find_meeting(con, key):
     return hits[0]
 
 
+def seconds(value):
+    ok = isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value < 1e7
+    return value if ok else None
+
+
 def segments(con, mid):
+    count, chars = con.execute("select count(*), coalesce(sum(length(transcript)), 0) from transcripts "
+                               "where meeting_id = ?", (mid,)).fetchone()
+    if count > MAX_SENTENCES or chars > MAX_TRANSCRIPT_CHARS:
+        sys.exit(f"This meeting's transcript is too large ({count} segments, {chars} characters). Nothing was written.")
     rows = con.execute("""select transcript, timestamp, audio_start_time, audio_end_time, speaker
                           from transcripts where meeting_id = ?
                           order by coalesce(audio_start_time, 0), timestamp""", (mid,)).fetchall()
-    return [{"text": r["transcript"].strip(), "start": r["audio_start_time"], "end": r["audio_end_time"],
-             "speaker": r["speaker"], "wallclock": r["timestamp"]} for r in rows if r["transcript"].strip()]
+    out = []
+    for r in rows:
+        if r["transcript"] is None:
+            continue
+        if not isinstance(r["transcript"], str):
+            sys.exit("A transcript row holds something that is not text. Nothing was written.")
+        text = oneline(r["transcript"])
+        if text:
+            out.append({"text": text, "start": seconds(r["audio_start_time"]), "end": seconds(r["audio_end_time"]),
+                        "speaker": oneline(r["speaker"]) if isinstance(r["speaker"], str) else None,
+                        "wallclock": r["timestamp"]})
+    return out
 
 
 def summary_markdown(con, mid):
-    r = con.execute("select status, result from summary_processes where meeting_id = ?", (mid,)).fetchone()
-    if not r or not r["result"]:
-        return None, (r["status"] if r else None)
+    r = con.execute("select status, length(result) as n from summary_processes where meeting_id = ?",
+                    (mid,)).fetchone()
+    if not r:
+        return None, None
+    status = oneline(r["status"] or "") or None
+    if (r["n"] or 0) > MAX_SUMMARY_CHARS:
+        sys.exit(f"This meeting's summary is too large ({r['n']} characters). Nothing was written.")
+    result = con.execute("select result from summary_processes where meeting_id = ?", (mid,)).fetchone()["result"]
+    if not result or not isinstance(result, str):
+        return None, status
     try:
-        data = json.loads(r["result"])
+        data = json.loads(result)
         md = data.get("markdown") if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-        md = r["result"]
-    return md, r["status"]
+    except (json.JSONDecodeError, RecursionError):
+        md = result
+    if not isinstance(md, str):
+        return None, status
+    return md.encode("utf-8", "replace").decode("utf-8"), status
 
 
 # ---------- parsing the summary ----------
@@ -154,9 +239,12 @@ def parse_sections(md: str) -> dict:
     sections, cur = {}, "_preamble"
     for line in md.splitlines():
         s = line.strip()
-        m = re.match(r"^(?:#{1,4}\s*(.+?)\s*#*$|\*\*(.+?)\*\*:?$)", s)
+        # One group per heading style; trimming is done in Python, because a regex that trims
+        # trailing blanks itself takes seconds on a long run of them.
+        m = re.match(r"^(?:#{1,4}(.+)|\*\*(.+?)\*\*:?)$", s)
         if m:
-            cur = (m.group(1) or m.group(2)).strip().strip("*").strip()
+            title = m.group(2) or m.group(1).strip().rstrip("#")
+            cur = title.strip().strip("*").strip()
             sections.setdefault(cur, [])
             continue
         if not s or re.match(r"^\|?\s*:?-{2,}", s):
@@ -191,8 +279,9 @@ def stem(w):
     return w
 
 
+@functools.lru_cache(maxsize=1 << 16)  # every item looks at the same transcript spans
 def toks(text):
-    return [stem(w) for w in re.findall(r"[a-z0-9]+", text.lower().replace(",", "")) if w not in STOP]
+    return tuple(stem(w) for w in re.findall(r"[a-z0-9]+", text.lower().replace(",", "")) if w not in STOP)
 
 
 def fmt_t(sec):
@@ -220,11 +309,22 @@ def num2words(n: int) -> str:
     return num2words(n // 1_000_000) + " million" + ("" if n % 1_000_000 == 0 else " " + num2words(n % 1_000_000))
 
 
-def number_words(text: str) -> set:
-    """Every number word a text states, with digits spelled out ("$450" -> four, hundred, fifty)."""
-    t = re.sub(r"\d[\d,]*", lambda m: " " + num2words(int(m.group(0).replace(",", "") or 0)) + " ", text.lower())
+@functools.lru_cache(maxsize=1 << 16)
+def number_words(text: str) -> frozenset:
+    """Every number word a text states, with digits spelled out ("$450" -> four, hundred, fifty).
+    A run of more than 12 digits is kept as digits, so it only matches the same digits."""
+    long_runs = set()
+
+    def spell(m):
+        digits = m.group(0).replace(",", "")
+        if len(digits) > 12:
+            long_runs.add(digits)
+            return " "
+        return " " + num2words(int(digits)) + " "
+
+    t = re.sub(r"\d[\d,]*", spell, text.lower())
     t = re.sub(r"\ba (hundred|thousand|million)\b", r"one \1", t)  # "a hundred" == 100
-    return {w for w in re.findall(r"[a-z]+", t) if w in NUMWORDS}
+    return frozenset({w for w in re.findall(r"[a-z]+", t) if w in NUMWORDS} | long_runs)
 
 
 def item_numbers(item: str) -> set:
@@ -307,6 +407,9 @@ def build(meeting, segs, md):
     }
     out = {"meeting": {k: meeting[k] for k in ("id", "title", "created_at")}, "summary_present": bool(md)}
     sents = sentences(segs)
+    total = sum(len(items) for items in groups.values())
+    if total > MAX_ITEMS or len(sents) > MAX_SENTENCES:
+        sys.exit(f"Too much to check ({total} items, {len(sents)} sentences). Nothing was written.")
     for g, items in groups.items():
         # next-step rows start with the owner; match on the action instead
         key = (lambda it: it.split(" | ", 1)[-1]) if g == "next_steps" else (lambda it: it)
@@ -336,12 +439,17 @@ def build(meeting, segs, md):
 # ---------- output ----------
 
 def write_transcript(meeting, segs, path):
-    lines = [f"# {meeting['title']}", "", f"Meetily meeting id `{meeting['id']}`, created {meeting['created_at']}.",
+    lines = [f"# {md_safe(meeting['title'])}", "", id_line(meeting),
              "Source labels: mic = our side, system = the other side of the call. Community edition has no speaker names.", ""]
     for s in segs:
-        lines.append(f"**[{fmt_t(s['start'])}] {SPEAKER.get(s['speaker'], s['speaker'] or 'unlabeled')}:** {s['text']}")
+        who = SPEAKER.get(s['speaker'], s['speaker'] or 'unlabeled')
+        lines.append(f"**[{fmt_t(s['start'])}] {md_safe(who)}:** {md_safe(s['text'])}")
         lines.append("")
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def id_line(meeting):
+    return f"Meetily meeting id `{oneline(meeting['id'])}`, created {md_safe(meeting['created_at'])}."
 
 
 def write_extraction(x, path):
@@ -351,18 +459,18 @@ def write_extraction(x, path):
             return L + ["_Nothing extracted._", ""]
         for n, r in enumerate(rows, 1):
             ev = r["evidence"]
-            L.append(f"{n}. {r[key]}")
-            who = SPEAKER.get(ev["speaker"], ev["speaker"] or "") if ev else ""
+            L.append(f"{n}. {md_safe(oneline(r[key]))}")
+            who = md_safe(SPEAKER.get(ev["speaker"], ev["speaker"] or "")) if ev else ""
             if ev and ev["status"] == "candidate":
-                L.append(f"   > Candidate quote, verify. [{ev['t']}] {who}: \"{ev['quote']}\" (word match {ev['score']})")
+                L.append(f"   > Candidate quote, verify. [{ev['t']}] {who}: \"{md_safe(ev['quote'])}\" (word match {ev['score']})")
             elif ev:
                 L.append(f"   > NUMBERS NOT IN QUOTE ({', '.join(ev['numbers_missing'])}). Closest words "
-                         f"[{ev['t']}]: \"{ev['quote']}\". Check this item by hand.")
+                         f"[{ev['t']}]: \"{md_safe(ev['quote'])}\". Check this item by hand.")
             else:
                 L.append("   > NO CANDIDATE QUOTE FOUND. Check this item by hand before using it.")
         return L + [""]
     st = x["stats"]
-    L = [f"# Discovery extraction: {x['meeting']['title']}", "",
+    L = [f"# Discovery extraction: {md_safe(x['meeting']['title'])}", "",
          f"Items: {st['items']}. Candidate quote found: {st['items_with_candidate_quote']}. "
          f"Numbers not in quote: {len(st['items_numbers_missing'])}. No quote: {len(st['items_without_quote'])}.", "",
          CANDIDATE_NOTE, ""]
@@ -376,7 +484,38 @@ def write_extraction(x, path):
     L += block("Decision makers", x["decision_makers"])
     L += block("Next steps", x["next_steps"])
     L += block("Candidate agent tasks (for Axiom to judge; one lane per engagement)", x["candidate_agent_tasks"], key="task")
-    path.write_text("\n".join(L))
+    path.write_text("\n".join(L), encoding="utf-8")
+
+
+def slug(text):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", text)[:100].strip("-.")
+
+
+def out_dir(out: Path, meeting) -> Path:
+    """A folder directly under `out`. A title such as ".." cannot leave it, and two meetings with
+    one title do not overwrite each other."""
+    tag = slug(meeting["id"]) or "meeting"
+    d = out / (slug(meeting["title"]) or tag)
+    old = d / "transcript.md"
+    if old.is_file():
+        with open(old, encoding="utf-8", errors="replace") as f:
+            if id_line(meeting).split(",")[0] not in f.read(2000):
+                d = out / f"{d.name}-{tag}"
+    return d
+
+
+def write_outputs(d: Path, meeting, segs, x):
+    """Write all three files beside their final names first, so a full disk leaves no half file."""
+    d.mkdir(parents=True, exist_ok=True)
+    part = Path(tempfile.mkdtemp(prefix=".part-", dir=d))
+    try:
+        write_transcript(meeting, segs, part / "transcript.md")
+        (part / "extraction.json").write_text(json.dumps(x, indent=1), encoding="utf-8")
+        write_extraction(x, part / "extraction.md")
+        for name in ("transcript.md", "extraction.json", "extraction.md"):
+            os.replace(part / name, d / name)
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
 
 
 def main():
@@ -386,22 +525,29 @@ def main():
     ap.add_argument("--meeting")
     ap.add_argument("--out", type=Path, default=Path("out"))
     a = ap.parse_args()
+    for sig in ("SIGTERM", "SIGHUP"):  # exit normally, so the private snapshot is deleted
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), lambda n, _: sys.exit(128 + n))
+    try:
+        run(a)
+    except (sqlite3.Error, OSError) as e:
+        sys.exit(f"Stopped ({e}). No output file was left half written.")
+
+
+def run(a):
     con = open_copy(a.db)
     if a.list or not a.meeting:
         for r in list_meetings(con):
-            print(f"{r['id']}  {r['created_at'][:19]}  segs={r['segs']:<4} summary={r['summary']}  {r['title']}")
+            print(f"{oneline(r['id'])}  {r['created_at'][:19]}  segs={r['segs']:<4} summary={r['summary']}  {r['title']}")
         return
     m = find_meeting(con, a.meeting)
     segs = segments(con, m["id"])
     md, status = summary_markdown(con, m["id"])
-    d = a.out / re.sub(r"[^A-Za-z0-9_.-]+", "-", m["title"]).strip("-")
-    d.mkdir(parents=True, exist_ok=True)
-    write_transcript(m, segs, d / "transcript.md")
     x = build(m, segs, md)
     x["summary_status"] = status
     x["summary_markdown"] = md
-    (d / "extraction.json").write_text(json.dumps(x, indent=1))
-    write_extraction(x, d / "extraction.md")
+    d = out_dir(a.out, m)
+    write_outputs(d, m, segs, x)
     st = x["stats"]
     print(f"wrote {d}/transcript.md, extraction.md, extraction.json ({len(segs)} segments; "
           f"candidate quote for {st['items_with_candidate_quote']}/{st['items']} items, "

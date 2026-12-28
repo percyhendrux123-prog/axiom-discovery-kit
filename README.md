@@ -9,7 +9,7 @@ Axiom uses this on **its own** discovery calls. The audio and transcripts stay o
 | Path | What it is |
 |---|---|
 | `templates/axiom_discovery.json` | Meetily summary template: company and people, workflow steps, volumes and timing, tools, pain points, desired outcome and measure, decision makers, next steps |
-| `meetily_reader.py` | Reads one coherent, read-only snapshot of Meetily's local SQLite (SQLite backup API; it never writes the live file; if the database is locked or in an unexpected state it stops and reads nothing) and writes `transcript.md` plus `extraction.md`/`.json`. Each extracted item gets a **candidate quote**: the closest transcript sentence by word overlap that is not a bare question and contains every number the item states. Items whose numbers are not in the quote, or with no match, are flagged. A candidate quote is a word match, not proof. Standard library only. |
+| `meetily_reader.py` | Reads one coherent, read-only snapshot of Meetily's local SQLite (SQLite backup API; it never writes the live file; if the database is locked, damaged or in an unexpected state it stops and reads nothing) and writes `transcript.md` plus `extraction.md`/`.json`. Each extracted item gets a **candidate quote**: the closest transcript sentence by word overlap that is not a bare question and contains every number the item states (a bare "one" or "zero" is not checked). Items whose numbers are not in the quote, or with no match, are flagged. A candidate quote is a word match, not proof. Standard library only. |
 | `eval/` | The eval harness: synthetic call scripts (the ground truth), TTS render and mixing scripts, WER and keyword-checklist scoring, the hand audits, per-meeting segment counts, network-watch logs, and the results |
 | `tests/` | Unit tests for the reader, the snapshot, the scorer and the text normaliser |
 
@@ -69,14 +69,25 @@ What this shows and what it doesn't:
 
 ## Running the eval
 
+The eval scripts are for the synthetic calls only. Some write meeting titles and text into `eval/results/`, which git tracks.
+
 ```sh
 python3 -m unittest discover -s tests
 python3 eval/score.py --call call1-hvac --meeting <meeting-id> --method import-clean --summary-model qwen3.5-4b
 python3 eval/report.py         # REWRITES eval/results/results.md and results.json
-eval/rescore_all.sh            # re-scores every run in eval/meetings.json (needs the eval meetings in Meetily)
-python3 eval/export_counts.py  # per-meeting segment and speaker counts
+eval/rescore_all.sh            # DELETES and rebuilds scores and extractions; needs every meeting in eval/meetings.json
+python3 eval/export_counts.py  # per-meeting segment and speaker counts; stops on a meeting not in eval/meetings.json
 ```
 Rendering new audio needs a local Qwen3-TTS VoiceDesign environment (`eval/render.py`, then `eval/assemble.py <call> clean|noise|overlap`). Audio files are not in this repo.
+
+## Known limits
+
+- **A candidate quote can support a wrong item.** It is a word match. Numbers are compared as a set of number words, so order, units and sign are not checked ("four hundred five" matches "five hundred four"), and neither are a bare "one" or "zero", "twice" or "a couple".
+- **The output repeats other people's words.** The Markdown defuses HTML, image and link syntax, but a bare web address may still be clickable. An AI tool that reads these files should treat them as information, not instructions. Giving them to a cloud tool sends the call's text off the Mac.
+- **The output is not encrypted.** It holds what was said on the call. git ignores `out/`, not other folder names.
+- **A force-kill can leave a copy behind.** While it runs, the reader keeps a private snapshot of the whole database (every meeting) in the system temp folder, named `meetily-read-*`. It is removed on a normal exit, Ctrl-C or SIGTERM, not on SIGKILL or power loss.
+- **Size limits.** It stops on a database over 2 GiB, a meeting over 500,000 characters or 10,000 sentences, a summary over 200,000 characters, or more than 300 extracted items.
+- **Made for Meetily 0.4.1.** A later version that changes the database layout may be refused. A `--db` path that is a symlink is followed.
 
 ## Credit
 

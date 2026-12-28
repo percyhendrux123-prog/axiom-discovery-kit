@@ -1,6 +1,6 @@
 """Render synthetic two-voice discovery calls with Qwen3-TTS VoiceDesign (local).
 
-Usage: ~/dev/voice-lab/qwen/.venv/bin/python render.py call1-hvac [call2-property ...]
+Usage: python render.py call1-hvac [call2-property ...]   (in an environment with qwen_tts, torch, soundfile)
 Writes eval/audio/<call>/line-NNN.wav (one per script line) and lines.json.
 Assembly (gaps, noise, overlap, stems) is done by assemble.py.
 """
