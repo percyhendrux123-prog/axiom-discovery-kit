@@ -1,4 +1,4 @@
-# A183 · Meetily for Axiom: eval results
+# Meetily for Axiom: eval results
 
 Run 2026-11-01 (Sunday) on the Mac mini (Apple M6, 16 GB RAM, macOS 27.0.1) with Meetily Community 0.4.1. The agent ran it and the numbers come from scripts. All audio is synthetic. There are no clients, no prospects and no real calls. Revised the same day after a code review: the scorer and the quote matcher were made stricter and every number below was regenerated (see "Revision" at the end).
 

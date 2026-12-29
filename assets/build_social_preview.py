@@ -1,8 +1,9 @@
-"""GitHub social preview for axiom-discovery-kit. 1280x640 PNG, Axiom letterhead (DESIGN.md).
+"""GitHub social preview for axiom-discovery-kit. 1280x640 PNG, Axiom letterhead.
 
 Numbers and terminal lines are copied from eval/RESULTS.md and the call-1 extraction
 (synthetic call; terminal text is condensed from extraction.md, the quotes are verbatim).
-Run: python3 assets/build_social_preview.py
+Needs Pillow, macOS system fonts and the Cinzel font (OFL); set CINZEL_TTF to its path.
+Run: CINZEL_TTF=/path/Cinzel.ttf python3 assets/build_social_preview.py
 """
 import os
 from PIL import Image, ImageDraw, ImageFont
@@ -11,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "social-preview.png")
 W, H, S = 1280, 640, 2
 STONE, INK, NAVY, BRASS, GREY = (242, 238, 230), (18, 19, 22), (21, 32, 58), (140, 115, 80), (98, 98, 96)
-CINZEL = os.path.expanduser("~/axiom/Axiom-deploy/assets/fonts/Cinzel.ttf")
+CINZEL = os.environ.get("CINZEL_TTF", os.path.join(HERE, "Cinzel.ttf"))
 BASK = "/System/Library/Fonts/Supplemental/Baskerville.ttc"
 MONO = "/System/Library/Fonts/SFNSMono.ttf"
 

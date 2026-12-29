@@ -4,7 +4,8 @@
 Writes eval/results/segment-counts.json (every meeting in the database: id, title, creation time,
 segments, segments with an empty speaker field, distinct speaker values) and a plain-text transcript
 export for any meeting not already in eval/results/transcripts-raw/. All meetings in the eval
-database are synthetic test calls; run it only on a database that holds nothing else.
+database are synthetic test calls, and it stops if the database holds a meeting that is not in the
+names file.
 
   python3 eval/export_counts.py [--db <path>]
 """
@@ -22,8 +23,12 @@ a = ap.parse_args()
 
 names = {v["meeting_id"]: k for k, v in json.loads(a.names.read_text()).items()}
 con = mr.open_copy(a.db)
+meetings = mr.list_meetings(con)
+unknown = sum(m["id"] not in names for m in meetings)
+if unknown:  # titles go into eval/results, which git tracks: never write a real meeting there
+    sys.exit(f"{unknown} meeting(s) in this database are not in {a.names.name}. Nothing was written.")
 rows, raw_dir = [], HERE / "results" / "transcripts-raw"
-for m in mr.list_meetings(con):
+for m in meetings:
     r = con.execute("""select count(*) n, sum(speaker is null or trim(speaker) = '') empty,
                               group_concat(distinct speaker) vals
                        from transcripts where meeting_id = ?""", (m["id"],)).fetchone()
