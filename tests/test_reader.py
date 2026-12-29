@@ -322,6 +322,8 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual({json.loads((d / "extraction.json").read_text())["meeting"]["id"] for d in folders}, {"m1", "m2"})
         for d in folders:
             self.assertRegex(d.name, r"^Test-call-[0-9a-f]{16}$")
+            mid = json.loads((d / "extraction.json").read_text())["meeting"]["id"]
+            self.assertIn("`%s`" % mid, (d / "transcript.md").read_text())
 
     def test_no_title_can_take_another_meetings_folder(self):
         out = self.dir / "out"
@@ -342,6 +344,21 @@ class HardeningTests(unittest.TestCase):
             (d / "extraction.json").write_text(other)
             self.refused(self.cli("--meeting", "m1", "--out", str(d.parent)), "holds something else")
             self.assertEqual((d / "extraction.json").read_text(), other)
+
+    def test_the_owner_file_is_read_only_if_it_is_a_plain_file_in_the_folder(self):
+        d = self.write()
+        own = d / "extraction.json"
+        twin = self.dir / "twin.json"
+        twin.write_bytes(own.read_bytes())  # the right id, but somewhere else
+        big = own.read_bytes()
+        for make in (lambda: own.symlink_to(twin), lambda: os.mkfifo(own), own.mkdir, lambda: own.write_bytes(big + b" " * mr.MAX_OWN_BYTES)):
+            own.unlink()
+            make()
+            self.refused(self.cli("--meeting", "m1", "--out", str(d.parent)), "holds something else")
+            if own.is_dir():
+                own.rmdir()
+                own.touch()
+        self.assertEqual(twin.read_bytes(), big)
 
     def test_a_symlinked_meeting_folder_is_refused(self):
         d = self.write()

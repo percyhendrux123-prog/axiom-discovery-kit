@@ -43,6 +43,7 @@ MAX_TRANSCRIPT_CHARS = 500_000
 MAX_SENTENCES = 10_000
 MAX_SUMMARY_CHARS = 200_000
 MAX_ITEMS = 300
+MAX_OWN_BYTES = 64 * 1024 ** 2  # of an extraction.json this script wrote
 SQLITE_DONE = 101
 SNAPSHOT_SECONDS = 60
 COPY_PAGES = 25_000  # per step, about 100 MB; the time limit is checked between steps
@@ -512,16 +513,27 @@ def out_dir(out: Path, meeting) -> Path:
     """A folder directly under `out`, named by title and by a hash of the whole meeting id, so a title
     such as ".." cannot leave it and no two meetings share one."""
     tag = hashlib.sha256(meeting["id"].encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    d = out / f"{slug(meeting['title']) or 'meeting'}-{tag}"
-    old = d / "extraction.json"
-    if old.exists():
-        try:
-            owner = json.loads(old.read_text(encoding="utf-8"))["meeting"]["id"]
-        except (ValueError, KeyError, TypeError):
-            owner = None
-        if owner != meeting["id"]:
-            sys.exit(f"{d} holds something else. Move it away and try again. Nothing was written.")
-    return d
+    return out / f"{slug(meeting['title']) or 'meeting'}-{tag}"
+
+
+def _owner(folder: int):
+    """The meeting id in the folder's own extraction.json: None without that file, False if it is not
+    a plain file of ours. Read through the open folder, never through a link, a pipe or without a limit."""
+    try:
+        fd = os.open("extraction.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return False
+    with os.fdopen(fd, "rb") as f:
+        raw = f.read(MAX_OWN_BYTES + 1)
+    try:
+        return len(raw) <= MAX_OWN_BYTES and json.loads(raw)["meeting"]["id"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
 
 
 def _open_plain_folder(d: Path) -> int:
@@ -540,6 +552,8 @@ def write_outputs(d: Path, meeting, segs, x):
     d.mkdir(parents=True, exist_ok=True)
     folder = _open_plain_folder(d)
     try:
+        if _owner(folder) not in (None, meeting["id"]):
+            sys.exit(f"{d} holds something else. Move it away and try again. Nothing was written.")
         part = Path(tempfile.mkdtemp(prefix=".part-", dir=d.parent))
         try:
             write_transcript(meeting, segs, part / "transcript.md")
